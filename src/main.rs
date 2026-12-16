@@ -30,7 +30,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Log in with your password and verify this device with your recovery key
+    /// Log in and verify this device with your recovery key
     Login {
         /// Your Matrix ID, such as @alice:example.org
         user: OwnedUserId,
@@ -38,6 +38,10 @@ enum Command {
         /// Homeserver URL, if it cannot be discovered from your Matrix ID
         #[arg(long, value_name = "URL")]
         homeserver: Option<String>,
+
+        /// Use the browser, even if the homeserver accepts a password
+        #[arg(long)]
+        browser: bool,
     },
     /// Log out and delete the local session and encryption keys
     Logout,
@@ -58,9 +62,11 @@ async fn main() -> Result<()> {
     let data_dir = DataDir::open(cli.data_dir)?;
 
     match cli.command {
-        Command::Login { user, homeserver } => {
-            session::login(&data_dir, &user, homeserver.as_deref()).await
-        }
+        Command::Login {
+            user,
+            homeserver,
+            browser,
+        } => session::login(&data_dir, &user, homeserver.as_deref(), browser).await,
         Command::Logout => session::logout(&data_dir).await,
         Command::Send { room, message } => {
             let client = data_dir.restore().await?;
