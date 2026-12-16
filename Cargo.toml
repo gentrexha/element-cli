@@ -1,0 +1,38 @@
+[package]
+name = "element-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "Send Matrix messages from the terminal"
+license = "MIT"
+repository = "https://github.com/gentrexha/element-cli"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+directories = "6.0.0"
+matrix-sdk = { version = "0.20.0", features = ["bundled-sqlite"] }
+rpassword = "7.5.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+matrix-sdk = { version = "0.20.0", features = ["testing"] }
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+# The Matrix SDK pulls in about 300 crates. Skipping their debug info keeps
+# target/ and the CI cache small; our own code keeps full debug info.
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+strip = true
