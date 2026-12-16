@@ -35,5 +35,6 @@ The order is the suggested order of work. Details are in the issues.
 - [ ] Log file with secrets removed ([#14](https://github.com/gentrexha/element-cli/issues/14))
 - [ ] Explain common errors in plain words ([#15](https://github.com/gentrexha/element-cli/issues/15))
 - [ ] End-to-end test against Synapse in CI ([#16](https://github.com/gentrexha/element-cli/issues/16))
+- [ ] Publish releases to Homebrew ([#21](https://github.com/gentrexha/element-cli/issues/21))
 - [ ] More ways to install ([#17](https://github.com/gentrexha/element-cli/issues/17))
 - [ ] Dependabot, security policy and templates ([#18](https://github.com/gentrexha/element-cli/issues/18))
