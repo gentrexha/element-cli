@@ -1,22 +1,43 @@
 //! Finding a room and sending to it.
 
-use anyhow::{Context, Result};
+use std::str::FromStr;
+
+use anyhow::{Context, Result, bail};
 use matrix_sdk::{
-    Client, RoomState,
+    Client, Room, RoomState,
     encryption::backups::futures::SteadyStateError,
-    ruma::{OwnedEventId, RoomId, RoomOrAliasId, events::room::message::RoomMessageEventContent},
+    ruma::{
+        IdParseError, OwnedEventId, OwnedRoomOrAliasId, OwnedUserId, RoomId, UserId,
+        events::room::{member::MembershipState, message::RoomMessageEventContent},
+    },
 };
 
-/// Sends a plain text message and returns the ID of the new event.
-///
-/// The SDK encrypts the message when the room is encrypted, and returns an
-/// error instead of falling back to plain text when it cannot.
-pub async fn send_text(
-    client: &Client,
-    target: &RoomOrAliasId,
-    message: &str,
-) -> Result<OwnedEventId> {
-    let room_id = match <&RoomId>::try_from(target) {
+/// Where a message goes.
+#[derive(Clone, Debug)]
+pub enum Target {
+    Room(OwnedRoomOrAliasId),
+    Person(OwnedUserId),
+}
+
+impl FromStr for Target {
+    type Err = IdParseError;
+
+    fn from_str(id: &str) -> Result<Self, Self::Err> {
+        if id.starts_with('@') {
+            id.parse().map(Self::Person)
+        } else {
+            id.parse().map(Self::Room)
+        }
+    }
+}
+
+/// Finds the room for a target, or starts a direct chat if that is allowed.
+pub async fn find_room(client: &Client, target: &Target, start_chat: bool) -> Result<Room> {
+    let id = match target {
+        Target::Room(id) => id,
+        Target::Person(person) => return find_direct_chat(client, person, start_chat).await,
+    };
+    let room_id = match <&RoomId>::try_from(&**id) {
         Ok(room_id) => room_id.to_owned(),
         Err(alias) => {
             client
@@ -26,11 +47,51 @@ pub async fn send_text(
                 .room_id
         }
     };
-    let room = client
+    client
         .get_room(&room_id)
         .filter(|room| room.state() == RoomState::Joined)
-        .with_context(|| format!("you are not in {target}. Join it in Element first"))?;
+        .with_context(|| format!("you are not in {id}. Join it in Element first"))
+}
 
+async fn find_direct_chat(client: &Client, person: &UserId, start_chat: bool) -> Result<Room> {
+    let mut chats = Vec::new();
+    for room in client.get_dm_rooms(person) {
+        // Nobody reads a message in a chat that the other person has left.
+        let member = room.get_member(person).await?;
+        if member.is_some_and(|member| {
+            matches!(
+                member.membership(),
+                MembershipState::Join | MembershipState::Invite
+            )
+        }) {
+            chats.push(room);
+        }
+    }
+    match chats.as_slice() {
+        [chat] => Ok(chat.clone()),
+        [] if start_chat => client
+            .create_dm(person)
+            .await
+            .with_context(|| format!("could not start a direct chat with {person}")),
+        [] => {
+            bail!("you have no direct chat with {person}. Add --start-chat to invite them to one")
+        }
+        // Guessing could put a private message in the wrong place.
+        _ => {
+            let ids: Vec<_> = chats.iter().map(|chat| chat.room_id().as_str()).collect();
+            bail!(
+                "you have several direct chats with {person}. Use the room ID of one: {}",
+                ids.join(", ")
+            )
+        }
+    }
+}
+
+/// Sends a plain text message and returns the ID of the new event.
+///
+/// The SDK encrypts the message when the room is encrypted, and returns an
+/// error instead of falling back to plain text when it cannot.
+pub async fn send_text(room: &Room, message: &str) -> Result<OwnedEventId> {
     let sent = room
         .send(RoomMessageEventContent::text_plain(message))
         .await
@@ -62,8 +123,45 @@ mod tests {
 
     use super::*;
 
-    fn target(id: &str) -> &RoomOrAliasId {
-        id.try_into().unwrap()
+    async fn send(client: &Client, target: &str, message: &str) -> Result<OwnedEventId> {
+        let room = find_room(client, &target.parse()?, false).await?;
+        send_text(&room, message).await
+    }
+
+    /// Alice, with Bob as the other member of each of these direct chats.
+    async fn alice_with_direct_chats(
+        server: &MatrixMockServer,
+        chats: &[&RoomId],
+        bobs_membership: &str,
+    ) -> Client {
+        let client = server.client_builder().build().await;
+        let bob = json!({
+            "type": "m.room.member",
+            "content": { "membership": bobs_membership },
+            "event_id": "$member",
+            "room_id": "!any:example.org",
+            "sender": "@bob:example.org",
+            "state_key": "@bob:example.org",
+            "origin_server_ts": 1,
+        });
+        server
+            .mock_get_members()
+            .ok(vec![serde_json::from_value(bob).unwrap()])
+            .mount()
+            .await;
+        for chat in chats {
+            server.sync_joined_room(&client, *chat).await;
+        }
+        server
+            .mock_sync()
+            .ok_and_run(&client, |sync| {
+                sync.add_custom_global_account_data(json!({
+                    "type": "m.direct",
+                    "content": { "@bob:example.org": chats },
+                }));
+            })
+            .await;
+        client
     }
 
     #[tokio::test]
@@ -87,8 +185,8 @@ mod tests {
             .mount()
             .await;
 
-        for id in ["!team:example.org", "#team:example.org"] {
-            let sent = send_text(&client, target(id), "hello").await.unwrap();
+        for target in ["!team:example.org", "#team:example.org"] {
+            let sent = send(&client, target, "hello").await.unwrap();
             assert_eq!(sent, event_id!("$sent"));
         }
     }
@@ -122,7 +220,7 @@ mod tests {
             .mount()
             .await;
 
-        send_text(&alice, target("!secret:example.org"), "attack at dawn")
+        send(&alice, "!secret:example.org", "attack at dawn")
             .await
             .unwrap();
 
@@ -149,7 +247,7 @@ mod tests {
             .mount()
             .await;
 
-        send_text(&client, target("!team:example.org"), "hello")
+        send(&client, "!team:example.org", "hello")
             .await
             .unwrap_err();
     }
@@ -159,10 +257,58 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let error = send_text(&client, target("!other:example.org"), "hello")
+        let error = send(&client, "!other:example.org", "hello")
             .await
             .unwrap_err();
 
         assert!(error.to_string().contains("you are not in"));
+    }
+
+    #[tokio::test]
+    async fn finds_the_direct_chat_with_a_person() {
+        let server = MatrixMockServer::new().await;
+        let chat = room_id!("!chat:example.org");
+        let client = alice_with_direct_chats(&server, &[chat], "join").await;
+
+        let person = "@bob:example.org".parse().unwrap();
+        let room = find_room(&client, &person, false).await.unwrap();
+
+        assert_eq!(room.room_id(), chat);
+    }
+
+    #[tokio::test]
+    async fn does_not_guess_between_direct_chats() {
+        let server = MatrixMockServer::new().await;
+        let chats = [room_id!("!one:example.org"), room_id!("!two:example.org")];
+        let client = alice_with_direct_chats(&server, &chats, "join").await;
+
+        let error = send(&client, "@bob:example.org", "hello")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("!one:example.org") && error.contains("!two:example.org"));
+    }
+
+    #[tokio::test]
+    async fn invites_a_person_only_when_asked_to() {
+        let server = MatrixMockServer::new().await;
+        // Bob has left the only chat, so it does not count.
+        let left = room_id!("!left:example.org");
+        let client = alice_with_direct_chats(&server, &[left], "leave").await;
+        let person = "@bob:example.org".parse().unwrap();
+
+        let error = find_room(&client, &person, false).await.unwrap_err();
+        assert!(error.to_string().contains("--start-chat"));
+
+        server
+            .mock_create_room()
+            .body_matches_partial_json(json!({ "is_direct": true, "invite": ["@bob:example.org"] }))
+            .ok_json(json!({ "room_id": "!new:example.org" }))
+            .mock_once()
+            .mount()
+            .await;
+        let room = find_room(&client, &person, true).await.unwrap();
+        assert_eq!(room.room_id(), room_id!("!new:example.org"));
     }
 }
