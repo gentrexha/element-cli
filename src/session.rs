@@ -5,6 +5,7 @@ use std::{
     io::{self, ErrorKind as IoErrorKind},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::Duration,
 };
 
@@ -12,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use directories::ProjectDirs;
 use matrix_sdk::{
     Client, ClientBuilder,
-    authentication::matrix::MatrixSession,
+    authentication::matrix::{MatrixAuth, MatrixSession},
     config::{RequestConfig, SyncSettings},
     ruma::{
         UserId,
@@ -24,6 +25,9 @@ use matrix_sdk::{
     },
 };
 use serde::{Deserialize, Serialize};
+
+/// What other devices show as the name of this one.
+const DEVICE_NAME: &str = "element-cli";
 
 /// Exclusive access to the directory that holds the session and encryption
 /// keys.
@@ -141,8 +145,13 @@ fn create_private_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("could not create {}", path.display()))
 }
 
-/// Logs in with a password, then verifies the new device with the recovery key.
-pub async fn login(data_dir: &DataDir, user: &UserId, homeserver: Option<&str>) -> Result<()> {
+/// Logs in with a password or the browser, then verifies the new device.
+pub async fn login(
+    data_dir: &DataDir,
+    user: &UserId,
+    homeserver: Option<&str>,
+    use_browser: bool,
+) -> Result<()> {
     if let Some(session) = data_dir.load()? {
         bail!(
             "already logged in as {}. Run `element-cli logout` first",
@@ -163,24 +172,35 @@ pub async fn login(data_dir: &DataDir, user: &UserId, homeserver: Option<&str>) 
         })?;
 
     let auth = client.matrix_auth();
-    let login_types = auth
+    let flows = auth
         .get_login_types()
         .await
-        .context("could not ask the homeserver how to log in")?;
-    if !login_types
-        .flows
-        .iter()
-        .any(|flow| matches!(flow, LoginType::Password(_)))
-    {
-        bail!("{server} does not offer password login, and browser login is not supported yet");
-    }
+        .context("could not ask the homeserver how to log in")?
+        .flows;
+    let offers_password = flows.iter().any(|f| matches!(f, LoginType::Password(_)));
+    let offers_browser = flows.iter().any(|f| matches!(f, LoginType::Sso(_)));
 
-    let password = rpassword::prompt_password("Password: ").context("could not read a password")?;
-    auth.login_username(user, &password)
-        .initial_device_display_name("element-cli")
-        .send()
-        .await
-        .context("could not log in")?;
+    if offers_password && !use_browser {
+        let password =
+            rpassword::prompt_password("Password: ").context("could not read a password")?;
+        auth.login_username(user, &password)
+            .initial_device_display_name(DEVICE_NAME)
+            .send()
+            .await
+            .context("could not log in")?;
+    } else if offers_browser {
+        log_in_with_browser(&auth, open_in_browser).await?;
+        // The browser decides on the account, for example the one it used last.
+        let actual = client.user_id().context("the homeserver sent no user ID")?;
+        if actual != user {
+            client.logout().await.ok();
+            bail!("the browser logged in as {actual}, not {user}");
+        }
+    } else if use_browser {
+        bail!("{server} does not offer browser login");
+    } else {
+        bail!("{server} offers neither password nor browser login");
+    }
     data_dir.save(&Session {
         homeserver: client.homeserver().to_string(),
         matrix: auth.session().context("the homeserver sent no session")?,
@@ -202,6 +222,35 @@ pub async fn login(data_dir: &DataDir, user: &UserId, homeserver: Option<&str>) 
     Ok(())
 }
 
+/// Sends the user to the login page of the homeserver and waits until the
+/// browser hands the result to a local port.
+async fn log_in_with_browser(auth: &MatrixAuth, open: impl FnOnce(&str) + Send) -> Result<()> {
+    auth.login_sso(|url| async move {
+        open(&url);
+        Ok(())
+    })
+    .initial_device_display_name(DEVICE_NAME)
+    .send()
+    .await
+    .context("could not log in with the browser")?;
+    Ok(())
+}
+
+fn open_in_browser(url: &str) {
+    eprintln!("Log in with your browser. If it does not open, visit:\n{url}");
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    // Failing is fine, because the address is on the screen.
+    let _ = Command::new(opener)
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
 /// Asks for the recovery key until it works or the user skips it, and returns
 /// whether the device ended up verified.
 async fn verify(client: &Client) -> Result<bool> {
@@ -209,7 +258,7 @@ async fn verify(client: &Client) -> Result<bool> {
     encryption.wait_for_e2ee_initialization_tasks().await;
 
     loop {
-        let key = rpassword::prompt_password("Recovery key (Enter to skip): ")
+        let key = rpassword::prompt_password("Recovery key or passphrase (Enter to skip): ")
             .context("could not read a recovery key")?;
         let key = key.trim();
         if key.is_empty() {
@@ -264,6 +313,7 @@ mod tests {
 
     use matrix_sdk::{
         SessionMeta, SessionTokens,
+        reqwest::{self, Url},
         ruma::{owned_device_id, owned_user_id, user_id},
         test_utils::mocks::MatrixMockServer,
     };
@@ -329,7 +379,7 @@ mod tests {
             .save(&session("https://example.org".to_owned()))
             .unwrap();
 
-        let error = login(&data_dir, user_id!("@bob:example.org"), None)
+        let error = login(&data_dir, user_id!("@bob:example.org"), None, false)
             .await
             .unwrap_err();
 
@@ -337,25 +387,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_explains_when_the_server_has_no_password_login() {
-        let (_temp, data_dir) = data_dir();
+    async fn login_explains_what_the_server_does_not_offer() {
+        for (flow, use_browser, reason) in [
+            ("m.login.token", false, "neither password nor browser login"),
+            ("m.login.password", true, "does not offer browser login"),
+        ] {
+            let (_temp, data_dir) = data_dir();
+            let server = MatrixMockServer::new().await;
+            server.mock_versions().ok().mount().await;
+            server
+                .mock_get_login_types()
+                .ok_json(json!({ "flows": [{ "type": flow }] }))
+                .mount()
+                .await;
+
+            let alice = user_id!("@alice:example.org");
+            let error = login(&data_dir, alice, Some(&server.uri()), use_browser)
+                .await
+                .unwrap_err();
+
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_login_uses_the_token_that_the_browser_brings_back() {
         let server = MatrixMockServer::new().await;
-        server.mock_versions().ok().mount().await;
         server
-            .mock_get_login_types()
-            .ok_json(json!({ "flows": [{ "type": "m.login.sso" }] }))
+            .mock_login()
+            .body_matches_partial_json(json!({
+                "type": "m.login.token",
+                "token": "from-the-browser",
+                "initial_device_display_name": "element-cli",
+            }))
+            .ok()
+            .mock_once()
             .mount()
             .await;
+        let client = server.client_builder().unlogged().build().await;
 
-        let error = login(
-            &data_dir,
-            user_id!("@alice:example.org"),
-            Some(&server.uri()),
-        )
-        .await
-        .unwrap_err();
+        // Does what a browser does after the login page: follow the redirect.
+        let browser = |url: &str| {
+            let url = Url::parse(url).unwrap();
+            let (_, redirect) = url
+                .query_pairs()
+                .find(|(key, _)| key == "redirectUrl")
+                .unwrap();
+            let callback = format!("{redirect}?loginToken=from-the-browser");
+            tokio::spawn(async move { reqwest::get(callback).await.unwrap() });
+        };
+        log_in_with_browser(&client.matrix_auth(), browser)
+            .await
+            .unwrap();
 
-        assert!(error.to_string().contains("does not offer password login"));
+        assert!(client.user_id().is_some());
     }
 
     #[tokio::test]

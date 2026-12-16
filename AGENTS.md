@@ -23,6 +23,7 @@ Most of these come from bugs found while testing against a real server.
 
 - Keep the lock in `DataDir` until the process exits. Without it, recipients could not decrypt 17 of 60 messages sent in parallel.
 - Send through `Room::send`. It encrypts when the room is encrypted and fails when it cannot tell.
+- Never guess where a private message goes, and never invite anyone without `--start-chat`.
 - Give every one-shot sync a zero timeout. By default the server waits 30 seconds for news.
 - Keep the SDK event cache off. It stores decrypted messages on disk in plain text.
 - Wait for background work, such as the key backup, before the command returns. Nothing runs after that.
