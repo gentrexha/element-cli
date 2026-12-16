@@ -1,0 +1,47 @@
+# Quick checks run on commit, slow ones on push. The commands are in the
+# Makefile. Run `make setup` once to install the hooks.
+default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit]
+files: (\.rs|^Cargo\.(toml|lock)|^rust-toolchain\.toml|^deny\.toml|^Makefile)$
+repos:
+  - repo: local
+    hooks:
+      - id: fmt
+        name: format
+        entry: make fmt
+        language: system
+        pass_filenames: false
+      - id: lint
+        name: lint
+        entry: make lint
+        language: system
+        pass_filenames: false
+      - id: unused-deps
+        name: unused dependencies
+        entry: make unused-deps
+        language: system
+        pass_filenames: false
+      - id: typecheck
+        name: typecheck all feature combinations
+        entry: make typecheck
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+      - id: test
+        name: test
+        entry: make test
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+      - id: doc
+        name: docs
+        entry: make doc
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+      - id: deny
+        name: dependency advisories, licenses, bans, sources
+        entry: make deny
+        language: system
+        pass_filenames: false
+        stages: [pre-push]

@@ -1,0 +1,32 @@
+# Run with `make deny`. Reference: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# The platforms in .github/workflows/release.yml.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+]
+
+[licenses]
+# MPL-2.0 comes with the Matrix SDK. It only asks us to publish changes to the
+# MPL files themselves, and we use those crates unmodified.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
